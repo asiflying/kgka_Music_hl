@@ -15,7 +15,17 @@ rootProject.layout.buildDirectory.value(newBuildDir)
 //  - jitpack.io（主站 + www 镜像）：SuperLyricApi (com.github.HChenX:SuperLyricApi:3.4)
 //    注意 JitPack 首次请求是懒构建（可能 404 后等 60~120s），workflow 已做自动重试。
 allprojects {
+    buildscript {
+        repositories {
+            maven { url = uri("https://maven.aliyun.com/repository/google") }
+            maven { url = uri("https://maven.aliyun.com/repository/public") }
+            google()
+            mavenCentral()
+        }
+    }
     repositories {
+        maven { url = uri("https://maven.aliyun.com/repository/google") }
+        maven { url = uri("https://maven.aliyun.com/repository/public") }
         google()
         mavenCentral()
         maven { url = uri("https://jitpack.io") }

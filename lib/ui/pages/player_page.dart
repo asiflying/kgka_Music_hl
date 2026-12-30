@@ -26,6 +26,7 @@ import '../widgets/blurred_lyric_view.dart';
 import '../widgets/baked_cover_image.dart';
 import '../widgets/desktop_player_bar.dart';
 import '../widgets/playback_speed_sheet.dart';
+import '../widgets/output_device_sheet.dart';
 import '../widgets/player_queue_view.dart';
 import '../widgets/sleep_timer_sheet.dart';
 import '../widgets/favorite_button.dart';
@@ -1122,6 +1123,22 @@ class _LandscapeHeader extends StatelessWidget {
                 SizedBox(width: compact ? 6 : 8),
               ],
               _LandscapeHeaderButton(
+                tooltip: player.isXiaoyaOutput ? '输出：小雅音箱' : '输出：手机扬声器',
+                size: compact ? 36 : 42,
+                iconSize: compact ? 20 : 22,
+                onPressed: () => showOutputDeviceSheet(
+                  context: context,
+                  player: player,
+                ),
+                iconColor: player.isXiaoyaOutput
+                    ? Theme.of(context).colorScheme.primary
+                    : Colors.white,
+                icon: player.isXiaoyaOutput
+                    ? Icons.speaker_rounded
+                    : Icons.phone_android_rounded,
+              ),
+              SizedBox(width: compact ? 6 : 8),
+              _LandscapeHeaderButton(
                 tooltip: liked ? '取消收藏' : '收藏',
                 size: compact ? 36 : 42,
                 iconSize: compact ? 20 : 22,
@@ -1156,6 +1173,14 @@ class _LandscapeHeader extends StatelessWidget {
       context: context,
       song: song,
       actions: [
+        SongSheetAction(
+          icon: player.isXiaoyaOutput
+              ? Icons.speaker_rounded
+              : Icons.phone_android_rounded,
+          title: '输出设备',
+          subtitle: player.isXiaoyaOutput ? '小雅音箱' : '手机扬声器',
+          onTap: () => showOutputDeviceSheet(context: context, player: player),
+        ),
         SongSheetAction(
           icon: Icons.speed_rounded,
           title: '倍速播放',
@@ -1980,6 +2005,21 @@ class _TopBar extends StatelessWidget {
                 const SizedBox(width: 6),
               ],
               _GlassIconButton(
+                tooltip: player.isXiaoyaOutput ? '输出：小雅音箱' : '输出：手机扬声器',
+                size: buttonSize,
+                onPressed: () => showOutputDeviceSheet(
+                  context: context,
+                  player: player,
+                ),
+                iconColor: player.isXiaoyaOutput
+                    ? Theme.of(context).colorScheme.primary
+                    : Colors.white,
+                icon: player.isXiaoyaOutput
+                    ? Icons.speaker_rounded
+                    : Icons.phone_android_rounded,
+              ),
+              SizedBox(width: compact ? 4 : 6),
+              _GlassIconButton(
                 tooltip: liked ? '取消收藏' : '收藏',
                 size: buttonSize,
                 onPressed:
@@ -2012,6 +2052,15 @@ class _TopBar extends StatelessWidget {
       song: song,
       actions: [
         // Grid actions
+        SongSheetAction(
+          icon: player.isXiaoyaOutput
+              ? Icons.speaker_rounded
+              : Icons.phone_android_rounded,
+          title: '输出设备',
+          subtitle: player.isXiaoyaOutput ? '小雅音箱' : '手机扬声器',
+          isGrid: true,
+          onTap: () => showOutputDeviceSheet(context: context, player: player),
+        ),
         SongSheetAction(
           icon: Icons.speed_rounded,
           title: '倍速',
@@ -2178,6 +2227,16 @@ class _PosterPlayerPageState extends State<_PosterPlayerPage>
       context: context,
       song: widget.song,
       actions: [
+        SongSheetAction(
+          icon: widget.player.isXiaoyaOutput
+              ? Icons.speaker_rounded
+              : Icons.phone_android_rounded,
+          title: '输出设备',
+          subtitle: widget.player.isXiaoyaOutput ? '小雅音箱' : '手机扬声器',
+          isGrid: true,
+          onTap: () =>
+              showOutputDeviceSheet(context: context, player: widget.player),
+        ),
         SongSheetAction(
           icon: Icons.speed_rounded,
           title: '倍速',

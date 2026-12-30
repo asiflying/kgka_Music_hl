@@ -446,6 +446,23 @@ class MusicAudioHandler extends BaseAudioHandler
     refreshMediaControls();
   }
 
+  /// 远程输出（如小雅音箱）时仅更新队列/通知栏元数据，不在手机本地加载音频。
+  void loadRemoteMetadataOnly({
+    required Song song,
+    required List<Song> queueSongs,
+    required int queueIndex,
+  }) {
+    _swapGeneration++;
+    _currentSong = song;
+    _queueIndex = queueIndex < 0 ? 0 : queueIndex;
+    _sourceSong = song;
+    if (queueSongs.isNotEmpty) {
+      _publishMediaQueueIfChanged(queueSongs);
+    }
+    mediaItem.add(_mediaItemFor(song));
+    refreshMediaControls();
+  }
+
   /// 切换音源，并且保证不会无限期挂起。
   ///
   /// 三层保护：

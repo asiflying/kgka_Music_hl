@@ -37,6 +37,7 @@ import '../services/playback_history_service.dart';
 import '../services/playback_stats_service.dart';
 import '../services/super_lyric_service.dart';
 import '../services/netease_image_provider.dart';
+import '../services/xiaoya_output_service.dart';
 import 'download_controller.dart';
 import 'local_music_controller.dart';
 
@@ -154,6 +155,12 @@ class PlayerController extends ChangeNotifier {
   /// 本地音乐控制器（由 main.dart 在创建后注入，用于读取内嵌歌词等）。
   LocalMusicController? localMusic;
 
+  /// 小雅 Home 音箱远程输出服务（切换手机扬声器 / 小雅音箱）。
+  final XiaoyaOutputService xiaoya = XiaoyaOutputService();
+  bool get isXiaoyaOutput => xiaoya.isXiaoya;
+  String? _lastLoadedUrl;
+  bool _phoneSourceLoaded = false;
+
   /// 覆盖音源切换上限，仅供测试注入短超时；生产环境保持 null。
   final Duration? sourceChangeCeilingOverride;
 
@@ -179,6 +186,11 @@ class PlayerController extends ChangeNotifier {
         if (!_settingsRestored.isCompleted) _settingsRestored.complete();
       }
     }());
+    xiaoya.onStatus = _handleXiaoyaStatus;
+    xiaoya.onTrackEnded = _handleXiaoyaTrackEnded;
+    xiaoya.onTakenOver = _handleXiaoyaTakenOver;
+    xiaoya.addListener(_onXiaoyaChanged);
+    unawaited(xiaoya.restore());
     unawaited(_superLyric.registerPublisher());
     _audioHandler.attachTransportControls(
       onNext: () => _navigate(PlayOrigin.systemMedia),
@@ -198,6 +210,7 @@ class PlayerController extends ChangeNotifier {
     _desktopLyrics.setVisibilityChangedHandler(_handleDesktopLyricsVisibility);
     _desktopLyrics.setLockChangedHandler(_handleDesktopLyricsLockChanged);
     _positionSub = audioPlayer.positionStream.listen((value) {
+      if (isXiaoyaOutput) return;
       if (!_isSeeking) {
         _setPositionBase(value, playing: isPlaying);
       }
@@ -209,10 +222,12 @@ class PlayerController extends ChangeNotifier {
       // position 高频变化仅推送到 positionNotifier，避免全量广播触发整页 rebuild
     });
     _durationSub = audioPlayer.durationStream.listen((value) {
+      if (isXiaoyaOutput) return;
       duration = value ?? Duration.zero;
       notifyListeners();
     });
     _stateSub = audioPlayer.playerStateStream.listen((value) {
+      if (isXiaoyaOutput) return;
       final wasPlaying = isPlaying;
       isPlaying = value.playing;
       isBuffering =
@@ -390,11 +405,148 @@ class PlayerController extends ChangeNotifier {
   bool _dispatchingEngineSeek = false;
 
   Future<void> _engineSeek(Duration position) {
+    if (isXiaoyaOutput) {
+      return xiaoya.seek(position);
+    }
     _dispatchingEngineSeek = true;
     try {
       return _audioHandler.seek(position);
     } finally {
       _dispatchingEngineSeek = false;
+    }
+  }
+
+  void _onXiaoyaChanged() {
+    if (!_disposed) notifyListeners();
+  }
+
+  void _handleXiaoyaStatus(XiaoyaStatus st) {
+    if (_disposed || !isXiaoyaOutput) return;
+    final wasPlaying = isPlaying;
+    final wasBuffering = isBuffering;
+    isPlaying = st.isPlaying;
+    isBuffering = st.isLoading;
+    if (st.duration > 0) {
+      final newDur = Duration(milliseconds: (st.duration * 1000).round());
+      if ((newDur - duration).abs() > const Duration(milliseconds: 500)) {
+        duration = newDur;
+      }
+    }
+    if (!_isSeeking && !_isScrubbing) {
+      final pos = Duration(milliseconds: (st.pos * 1000).round());
+      _setPositionBase(pos, playing: isPlaying);
+      _syncLyricsFromPosition();
+    }
+    if (isPlaying != wasPlaying || isBuffering != wasBuffering) {
+      _syncDesktopPlayState();
+      _syncSuperLyricFromPosition(activeLyricIndex);
+      _syncBluetoothLyricsFromPosition();
+      notifyListeners();
+    }
+  }
+
+  void _handleXiaoyaTrackEnded() {
+    if (_disposed || !isXiaoyaOutput) return;
+    if (_completionConsumed) return;
+    _completionConsumed = true;
+    isPlaying = false;
+    _guard.recordPause(PauseCause.completion, _currentRouteSnapshot());
+    notifyListeners();
+    unawaited(_navigate(PlayOrigin.automatic));
+  }
+
+  void _handleXiaoyaTakenOver(XiaoyaStatus st) {
+    if (_disposed || !isXiaoyaOutput) return;
+    // Another client (PC EchoMusic / Web UI) started a different track on the speaker.
+    // Freeze this phone's UI as paused without changing its song or position.
+    if (isPlaying || isBuffering) {
+      isPlaying = false;
+      isBuffering = false;
+      _setPositionBase(position, playing: false);
+      _syncDesktopPlayState();
+      notifyListeners();
+    }
+  }
+
+  Future<String?> setOutputTarget(AudioOutputTarget target) async {
+    if (xiaoya.target == target) return null;
+    final song = currentSong;
+    final savedPos = position;
+    final wasPlaying = isPlaying;
+
+    if (target == AudioOutputTarget.xiaoya) {
+      final ok = await xiaoya.testConnection();
+      if (!ok) {
+        return xiaoya.lastError ?? '无法连接到小雅音箱，请检查 IP 和 Wi-Fi';
+      }
+      await _audioHandler.pause(userInitiated: false);
+      await xiaoya.setTarget(AudioOutputTarget.xiaoya);
+      if (song != null && _lastLoadedUrl != null && _lastLoadedUrl!.isNotEmpty) {
+        if (!_lastLoadedUrl!.startsWith('http://') &&
+            !_lastLoadedUrl!.startsWith('https://')) {
+          isPlaying = false;
+          notifyListeners();
+          return '当前为本地歌曲，已切换至小雅，请选择在线歌曲播放';
+        }
+        try {
+          isBuffering = true;
+          notifyListeners();
+          await xiaoya.playUrl(
+            song: song,
+            url: _lastLoadedUrl!,
+            initialPosition: savedPos,
+          );
+          if (!wasPlaying) {
+            await xiaoya.pause();
+            isPlaying = false;
+          } else {
+            isPlaying = true;
+          }
+          isBuffering = false;
+          _completionConsumed = false;
+          _setPositionBase(savedPos, playing: isPlaying);
+          notifyListeners();
+        } catch (e) {
+          isBuffering = false;
+          notifyListeners();
+          return '推送到小雅失败：$e';
+        }
+      } else {
+        isPlaying = false;
+        notifyListeners();
+      }
+      return null;
+    } else {
+      final owns = xiaoya.ownsActiveTrack;
+      final remotePos = owns && xiaoya.lastStatus != null
+          ? Duration(milliseconds: (xiaoya.lastStatus!.pos * 1000).round())
+          : savedPos;
+      final remotePlaying = owns
+          ? (xiaoya.lastStatus?.isPlaying ?? wasPlaying)
+          : false;
+      await xiaoya.stop();
+      await xiaoya.setTarget(AudioOutputTarget.phone);
+      if (song != null && _lastLoadedUrl != null && _lastLoadedUrl!.isNotEmpty) {
+        if (!_phoneSourceLoaded) {
+          await _audioHandler.loadSong(
+            song: song,
+            url: _lastLoadedUrl!,
+            queueSongs: queue,
+            queueIndex: _order.anchor < 0 ? 0 : _order.anchor,
+          );
+          _phoneSourceLoaded = true;
+        }
+        await _audioHandler.seek(remotePos);
+        _setPositionBase(remotePos, playing: remotePlaying);
+        if (remotePlaying) {
+          await _audioHandler.playInternal(PlayOrigin.userTap);
+          isPlaying = true;
+        } else {
+          isPlaying = false;
+        }
+      }
+      notifyListeners();
+      return null;
     }
   }
 
@@ -1504,6 +1656,27 @@ class PlayerController extends ChangeNotifier {
     required int queueIndex,
     int? requestSerial,
   }) async {
+    _lastLoadedUrl = url;
+    if (isXiaoyaOutput) {
+      _phoneSourceLoaded = false;
+      _audioHandler.loadRemoteMetadataOnly(
+        song: song,
+        queueSongs: queueSongs,
+        queueIndex: queueIndex,
+      );
+      await _audioHandler.pause(userInitiated: false);
+      await xiaoya.playUrl(song: song, url: url);
+      _completionConsumed = false;
+      isPlaying = true;
+      isBuffering = false;
+      if (song.duration != null && song.duration! > Duration.zero) {
+        duration = song.duration!;
+      }
+      _setPositionBase(Duration.zero, playing: true);
+      notifyListeners();
+      return;
+    }
+    _phoneSourceLoaded = true;
     try {
       await _audioHandler.loadSong(
         song: song,
@@ -1564,6 +1737,44 @@ class PlayerController extends ChangeNotifier {
         origin == PlayOrigin.userTap &&
         _guard.focus == InterruptionPhase.permanent;
     final resumeSerial = _autoResumeSerial;
+    if (isXiaoyaOutput) {
+      // If another client (e.g. PC EchoMusic) took over the speaker or this phone
+      // doesn't own the speaker's active trackSeq yet, re-push THIS phone's song
+      // at its saved position instead of resuming the other device's song.
+      if (!xiaoya.ownsActiveTrack) {
+        final song = currentSong;
+        final url = _lastLoadedUrl;
+        if (song != null &&
+            url != null &&
+            (url.startsWith('http://') || url.startsWith('https://'))) {
+          await xiaoya.playUrl(
+            song: song,
+            url: url,
+            initialPosition: position,
+          );
+          _completionConsumed = false;
+        } else {
+          return;
+        }
+      } else {
+        await xiaoya.resume();
+      }
+      isPlaying = true;
+      isBuffering = false;
+      _setPositionBase(position, playing: true);
+      if (recoveringFocus &&
+          resumeSerial == _autoResumeSerial &&
+          _guard.focus == InterruptionPhase.permanent) {
+        _guard.clearFocus();
+      }
+      _confirmPlaybackStarted(
+        systemMedia:
+            origin == PlayOrigin.systemMedia ||
+            origin == PlayOrigin.externalLink,
+      );
+      notifyListeners();
+      return;
+    }
     await _audioHandler.playInternal(origin);
     if ((expectedRequest != null && expectedRequest != _playRequestSerial) ||
         expectedIntent != _playbackIntentSerial) {
@@ -2947,7 +3158,8 @@ class PlayerController extends ChangeNotifier {
 
   Future<void> togglePlay({PlayOrigin origin = PlayOrigin.userTap}) async {
     _cancelAutomaticResume();
-    if (audioPlayer.playing) {
+    final currentlyPlaying = isXiaoyaOutput ? isPlaying : audioPlayer.playing;
+    if (currentlyPlaying) {
       await _enginePause();
       // 暂停瞬间落盘一次进度：用户经常暂停后直接退出，5 秒定时器
       // 可能还没触发，位置会停留在上一次保存点。
@@ -3050,7 +3262,8 @@ class PlayerController extends ChangeNotifier {
   }
 
   Future<void> play({PlayOrigin origin = PlayOrigin.userTap}) async {
-    if (!audioPlayer.playing) {
+    final currentlyPlaying = isXiaoyaOutput ? isPlaying : audioPlayer.playing;
+    if (!currentlyPlaying) {
       await togglePlay(origin: origin);
     }
   }
@@ -3061,7 +3274,8 @@ class PlayerController extends ChangeNotifier {
     // 无条件记录用户暂停（即使引擎已停）：阻断此后一切自动恢复，
     // 包括通话结束后按打断前的在播状态误恢复。
     _guard.recordPause(PauseCause.user, _currentRouteSnapshot());
-    if (audioPlayer.playing) {
+    final currentlyPlaying = isXiaoyaOutput ? isPlaying : audioPlayer.playing;
+    if (currentlyPlaying) {
       await togglePlay();
     }
   }
@@ -3631,6 +3845,13 @@ class PlayerController extends ChangeNotifier {
   Future<void> _enginePause({bool userInitiated = true}) async {
     _cancelNextPrebuffer();
     _lastSelfPauseAt = DateTime.now();
+    if (isXiaoyaOutput) {
+      isPlaying = false;
+      _setPositionBase(position, playing: false);
+      await xiaoya.pause();
+      notifyListeners();
+      return;
+    }
     await _audioHandler.pause(userInitiated: userInitiated);
   }
 
@@ -4854,6 +5075,8 @@ class PlayerController extends ChangeNotifier {
     _processingStateSub.cancel();
     _androidAudioSessionSub.cancel();
     _session.dispose();
+    xiaoya.removeListener(_onXiaoyaChanged);
+    xiaoya.dispose();
     _completionFallbackTimer?.cancel();
     unawaited(
       _audioEffects.configureEqualizer(
