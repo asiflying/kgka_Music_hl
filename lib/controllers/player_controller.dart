@@ -1738,30 +1738,58 @@ class PlayerController extends ChangeNotifier {
         _guard.focus == InterruptionPhase.permanent;
     final resumeSerial = _autoResumeSerial;
     if (isXiaoyaOutput) {
-      // If another client (e.g. PC EchoMusic) took over the speaker or this phone
-      // doesn't own the speaker's active trackSeq yet, re-push THIS phone's song
-      // at its saved position instead of resuming the other device's song.
-      if (!xiaoya.ownsActiveTrack) {
+      // Verify live trackSeq ownership on the speaker before sending resume.
+      // If PC EchoMusic or Web UI took over (even within the 900ms poll window
+      // or while backgrounded) or the speaker was stopped, re-push THIS phone's
+      // song at its saved position instead of resuming the other device's song.
+      final savedPos = position;
+      final resumeResult = await xiaoya.resume();
+      if ((expectedRequest != null && expectedRequest != _playRequestSerial) ||
+          expectedIntent != _playbackIntentSerial) {
+        return;
+      }
+      if (resumeResult == XiaoyaControlResult.unreachable) {
+        isPlaying = false;
+        isBuffering = false;
+        notifyListeners();
+        return;
+      }
+      if (resumeResult == XiaoyaControlResult.notOwned) {
         final song = currentSong;
         final url = _lastLoadedUrl;
         if (song != null &&
             url != null &&
             (url.startsWith('http://') || url.startsWith('https://'))) {
-          await xiaoya.playUrl(
-            song: song,
-            url: url,
-            initialPosition: position,
-          );
-          _completionConsumed = false;
+          try {
+            await xiaoya.playUrl(
+              song: song,
+              url: url,
+              initialPosition: savedPos,
+            );
+            _completionConsumed = false;
+          } catch (_) {
+            // URL may have expired; re-resolve and push the selected phone song.
+            final selected = _order.selected;
+            if (selected != null) {
+              await _playStep(selected, origin, retrySelection: true);
+              return;
+            }
+            isPlaying = false;
+            isBuffering = false;
+            notifyListeners();
+            return;
+          }
         } else {
+          final selected = _order.selected;
+          if (selected != null) {
+            await _playStep(selected, origin, retrySelection: true);
+          }
           return;
         }
-      } else {
-        await xiaoya.resume();
       }
       isPlaying = true;
       isBuffering = false;
-      _setPositionBase(position, playing: true);
+      _setPositionBase(savedPos, playing: true);
       if (recoveringFocus &&
           resumeSerial == _autoResumeSerial &&
           _guard.focus == InterruptionPhase.permanent) {
@@ -3173,7 +3201,8 @@ class PlayerController extends ChangeNotifier {
         return;
       }
       final intentSerial = _playbackIntentSerial;
-      if (audioPlayer.processingState == ProcessingState.completed) {
+      if (!isXiaoyaOutput &&
+          audioPlayer.processingState == ProcessingState.completed) {
         await _engineSeek(Duration.zero);
         _completedPlayRequest = null;
         if (audioPlayer.processingState != ProcessingState.completed) {

@@ -12,6 +12,12 @@ enum AudioOutputTarget {
   xiaoya,
 }
 
+enum XiaoyaControlResult {
+  ok,
+  notOwned,
+  unreachable,
+}
+
 class XiaoyaStatus {
   const XiaoyaStatus({
     required this.state,
@@ -69,6 +75,7 @@ class XiaoyaOutputService extends ChangeNotifier {
   bool _pollInFlight = false;
   int _activeTrackSeq = -1;
   int _lastEndedSeq = -1;
+  int _ownershipEpoch = 0;
   bool _ownsActiveTrack = false;
   bool _takenOverByOther = false;
 
@@ -190,6 +197,7 @@ class XiaoyaOutputService extends ChangeNotifier {
   Future<void> _pollOnce() async {
     if (_pollInFlight) return;
     _pollInFlight = true;
+    final epoch = _ownershipEpoch;
     try {
       final st = await _fetchStatus();
       if (st == null) return;
@@ -198,6 +206,13 @@ class XiaoyaOutputService extends ChangeNotifier {
       _volume = st.volume;
       _lastStatus = st;
       _lastError = null;
+
+      // Ignore ownership transitions if playUrl()/stop() updated ownership
+      // while this poll request was already in flight.
+      if (epoch != _ownershipEpoch) {
+        if (!wasConnected) notifyListeners();
+        return;
+      }
 
       if (_lastEndedSeq < 0) {
         _lastEndedSeq = st.endedSeq;
@@ -234,6 +249,50 @@ class XiaoyaOutputService extends ChangeNotifier {
       }
     } finally {
       _pollInFlight = false;
+    }
+  }
+
+  /// Fetches live `/api/status` right before sending resume/pause/seek so we
+  /// never act on another client's song (e.g. PC EchoMusic took over inside
+  /// the 900ms poll window or while the app was backgrounded).
+  Future<XiaoyaControlResult> _verifyOwnershipLive({
+    bool markTakenOver = true,
+  }) async {
+    if (!_ownsActiveTrack || _activeTrackSeq <= 0) {
+      return XiaoyaControlResult.notOwned;
+    }
+    final epoch = _ownershipEpoch;
+    try {
+      final st = await _fetchStatus(timeout: const Duration(milliseconds: 2500));
+      if (st == null) return XiaoyaControlResult.unreachable;
+      _connected = true;
+      _volume = st.volume;
+      _lastStatus = st;
+      _lastError = null;
+      if (epoch != _ownershipEpoch) {
+        return _ownsActiveTrack
+            ? XiaoyaControlResult.ok
+            : XiaoyaControlResult.notOwned;
+      }
+      if (st.trackSeq != _activeTrackSeq) {
+        _ownsActiveTrack = false;
+        _takenOverByOther = true;
+        _lastEndedSeq = st.endedSeq;
+        if (markTakenOver) onTakenOver?.call(st);
+        notifyListeners();
+        return XiaoyaControlResult.notOwned;
+      }
+      if (st.state == 'stopped' || st.state == 'error') {
+        _ownsActiveTrack = false;
+        notifyListeners();
+        return XiaoyaControlResult.notOwned;
+      }
+      return XiaoyaControlResult.ok;
+    } catch (e) {
+      _connected = false;
+      _lastError = '连接失败：$e';
+      notifyListeners();
+      return XiaoyaControlResult.unreachable;
     }
   }
 
@@ -297,10 +356,12 @@ class XiaoyaOutputService extends ChangeNotifier {
       throw Exception((map['error'] ?? '小雅播放失败').toString());
     }
     final st = XiaoyaStatus.fromJson(map['status'] as Map<String, dynamic>? ?? {});
+    _ownershipEpoch++;
+    final pushedSeq = st.trackSeq;
     _connected = true;
     _volume = st.volume;
     _lastStatus = st;
-    _activeTrackSeq = st.trackSeq;
+    _activeTrackSeq = pushedSeq;
     _lastEndedSeq = st.endedSeq;
     _ownsActiveTrack = true;
     _takenOverByOther = false;
@@ -309,6 +370,7 @@ class XiaoyaOutputService extends ChangeNotifier {
 
     if (initialPosition.inSeconds >= 2) {
       unawaited(Future<void>.delayed(const Duration(milliseconds: 900), () async {
+        if (!_ownsActiveTrack || _activeTrackSeq != pushedSeq) return;
         try {
           await seek(initialPosition);
         } catch (_) {}
@@ -317,28 +379,35 @@ class XiaoyaOutputService extends ChangeNotifier {
     return st;
   }
 
-  Future<void> pause() async {
-    if (!_ownsActiveTrack) return;
+  Future<XiaoyaControlResult> pause() async {
+    final ownership = await _verifyOwnershipLive();
+    if (ownership != XiaoyaControlResult.ok) return ownership;
     try {
       await _postControl({'action': 'pause'});
+      return XiaoyaControlResult.ok;
     } catch (e) {
       _lastError = '$e';
       notifyListeners();
+      return XiaoyaControlResult.unreachable;
     }
   }
 
-  Future<void> resume() async {
-    if (!_ownsActiveTrack) return;
+  Future<XiaoyaControlResult> resume() async {
+    final ownership = await _verifyOwnershipLive();
+    if (ownership != XiaoyaControlResult.ok) return ownership;
     try {
       await _postControl({'action': 'resume'});
+      return XiaoyaControlResult.ok;
     } catch (e) {
       _lastError = '$e';
       notifyListeners();
+      return XiaoyaControlResult.unreachable;
     }
   }
 
   Future<void> stop() async {
     final owned = _ownsActiveTrack;
+    _ownershipEpoch++;
     _ownsActiveTrack = false;
     _takenOverByOther = false;
     if (!owned) {
@@ -350,14 +419,18 @@ class XiaoyaOutputService extends ChangeNotifier {
     } catch (_) {}
   }
 
-  Future<void> seek(Duration position) async {
-    if (!_ownsActiveTrack) return;
+  Future<XiaoyaControlResult> seek(Duration position) async {
+    final ownership = await _verifyOwnershipLive();
+    if (ownership != XiaoyaControlResult.ok) return ownership;
     try {
       await _postControl({
         'action': 'seek',
         'value': position.inMilliseconds / 1000.0,
       });
-    } catch (_) {}
+      return XiaoyaControlResult.ok;
+    } catch (_) {
+      return XiaoyaControlResult.unreachable;
+    }
   }
 
   Future<void> setVolume(int pct) async {
